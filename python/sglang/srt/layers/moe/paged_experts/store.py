@@ -31,6 +31,13 @@ import torch
 logger = logging.getLogger(__name__)
 
 
+def accelerator_type() -> str:
+    """The current accelerator's device type (cuda, also on ROCm; npu, xpu, ...)."""
+    accelerator = getattr(torch, "accelerator", None)
+    current = accelerator.current_accelerator() if accelerator is not None else None
+    return current.type if current is not None else "cuda"
+
+
 def _pin_until_freed(shape, dtype: torch.dtype) -> torch.Tensor:
     """Page-locked host memory of exactly the tensor's size (torch's pinned allocator rounds
     every allocation up to a power of two): shared memory of that size, registered with CUDA

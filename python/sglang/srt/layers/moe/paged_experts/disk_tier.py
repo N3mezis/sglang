@@ -63,6 +63,11 @@ class ModelContext:
         # and the bytes reserved so far (target and draft can have different formats).
         self.fits_bytes: Optional[int] = None
         self.pinned_bytes = 0
+        # Every expert fits in host memory only without the input embedding: it stays on the
+        # GPU (host_embedding.py).
+        self.embedding_stays = False
+        # Host memory the budget reserved for the input embedding (host_embedding.py).
+        self.embedding_reserved = 0
         self.token_routed = 0  # leading layers that keep every expert in host memory
         self.space_checked = False
         self.device_state = None
@@ -85,7 +90,10 @@ def host_memory_budget_bytes(need_bytes: int) -> Optional[int]:
     """Pinned host memory for all expert stores, which need ``need_bytes`` to hold every
     expert: ``--paged-experts-host-memory-gb``; unset, None (every expert pinned, as without
     the disk tier) while they fit what is available now within the container's memory limit,
-    else that less the reserve HiCache also leaves."""
+    else that less the reserve HiCache also leaves. The input embedding's pinned table comes
+    out of the same budget, unless every expert fits only without it: then it stays on the GPU
+    (``host_embedding``) rather than send experts to disk."""
+    from sglang.srt.layers.moe.paged_experts.host_embedding import planned_bytes
     from sglang.srt.mem_cache.pool_host.base import (
         HICACHE_HOST_MEMORY_RESERVE_BYTES,
         host_memory_budget_plain_hugetlb,
@@ -93,21 +101,31 @@ def host_memory_budget_bytes(need_bytes: int) -> Optional[int]:
     from sglang.srt.mem_cache.storage.mmap.mmap_allocator import HUGEPAGE_MODE_OFF
     from sglang.srt.runtime_context import get_exec
 
+    table = planned_bytes()
     gb = get_exec().moe.paged_experts_host_memory_gb
     if gb is not None:
-        return int(gb * _GIB)
-    try:
-        # Plain RAM: pinned host rows are not hugetlb pages.
-        budget, _ = host_memory_budget_plain_hugetlb(
-            auto_size=True, page_size_and_mode=(0, HUGEPAGE_MODE_OFF)
-        )
-    except (RuntimeError, ValueError, KeyError) as e:
-        raise RuntimeError(
-            "Paged experts: cannot read the container's memory limit to size the host "
-            "budget for the disk tier; set --paged-experts-host-memory-gb"
-        ) from e
-    if need_bytes <= budget + HICACHE_HOST_MEMORY_RESERVE_BYTES:
-        current_model().fits_bytes = budget + HICACHE_HOST_MEMORY_RESERVE_BYTES
+        budget, slack = int(gb * _GIB), 0
+    else:
+        try:
+            # Plain RAM: pinned host rows are not hugetlb pages.
+            budget, _ = host_memory_budget_plain_hugetlb(
+                auto_size=True, page_size_and_mode=(0, HUGEPAGE_MODE_OFF)
+            )
+        except (RuntimeError, ValueError, KeyError) as e:
+            raise RuntimeError(
+                "Paged experts: cannot read the container's memory limit to size the host "
+                "budget for the disk tier; set --paged-experts-host-memory-gb"
+            ) from e
+        slack = HICACHE_HOST_MEMORY_RESERVE_BYTES
+    if table and budget - table + slack < need_bytes <= budget + slack:
+        current_model().embedding_stays = True
+        table = 0
+    budget -= table
+    current_model().embedding_reserved = table
+    if gb is not None:
+        return max(0, budget)
+    if need_bytes <= budget + slack:
+        current_model().fits_bytes = budget + slack
         return None
     return max(0, budget)
 
@@ -173,6 +191,17 @@ def host_rows(
         model.budget_measured = True
     if model.budget_bytes is None:
         required = model.pinned_bytes + layer_bytes
+        if (
+            model.fits_bytes is not None
+            and model.fits_bytes
+            < required
+            <= model.fits_bytes + model.embedding_reserved
+        ):
+            # The experts still fit with the input embedding's reserve given back: the table
+            # stays on the GPU (host_embedding.py) rather than the start failing.
+            model.fits_bytes += model.embedding_reserved
+            model.embedding_reserved = 0
+            model.embedding_stays = True
         if model.fits_bytes is not None and required > model.fits_bytes:
             raise RuntimeError(
                 f"Paged experts: the expert weights through layer {layer_id} require "
@@ -262,9 +291,11 @@ def tier_cache(
             num_experts,
             (model.budget_bytes or 0) / _GIB,
             os.path.dirname(cache.path),
-            f"; all of them in the {model.token_routed} layers routed by token id"
-            if model.token_routed
-            else "",
+            (
+                f"; all of them in the {model.token_routed} layers routed by token id"
+                if model.token_routed
+                else ""
+            ),
         )
     return cache
 
@@ -347,7 +378,8 @@ _fine_slack = threading.local()
 
 def _fine_timer_slack() -> None:
     """Give the calling thread a 1 ns timer slack, once: the resolve's 50 us poll sleep takes
-    ~107 us under Linux's default 50 us slack (a layer's row is seen that much later)."""
+    ~107 us under Linux's default 50 us slack (a layer's row is seen that much later).
+    """
     if getattr(_fine_slack, "set", False):
         return
     _fine_slack.set = True
@@ -645,7 +677,8 @@ class TieredExpertStore(HostExpertStore):
         is published (the host starts reading the disk), then the host-row hits are copied
         while it reads, and the step waits for its reads (``await_reads``). The host never
         reads into a row these copies read: ``plan`` skips the rows stamped with the published
-        clock. Outside a capture the host pages them in after the step (``resolve_pending``)."""
+        clock. Outside a capture the host pages them in after the step (``resolve_pending``).
+        """
         from sglang.kernels.ops.moe.paged_experts import (
             paged_experts_rows_to_slots,
             paged_experts_tiered_plan,
@@ -808,7 +841,8 @@ class _DeviceState:
         """In a captured step, for the layer's plan kernel (``paged_experts_tiered_plan``),
         which writes the layer's row to the host and then its clock (never 0 after a step) as
         the flag that the row has landed: the row's and the flag's UVA addresses and the row's
-        length, or None when the layer does not publish (a layer on the CPU: unit tests only)."""
+        length, or None when the layer does not publish (a layer on the CPU: unit tests only).
+        """
         _, stores, mailbox = self.groups[
             (store.num_slots, store.num_experts, store.num_rows)
         ]
