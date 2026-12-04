@@ -158,6 +158,30 @@ class TestLoadDraftEmbeddingFromCheckpoint(CustomTestCase):
             param = self._load(_Draft(), root)
         self._assert_loaded(param, expected)
 
+    def test_a_meta_placeholder_is_materialized_and_loaded(self):
+        """A draft that built its embedding as a meta placeholder for the target's
+        (qwen4_exp_mtp) gets a real table, loaded from the checkpoint, on a pipeline
+        stage without the target's embedding. Control: a plain weight load into a meta
+        parameter leaves it meta (what the helper did before)."""
+        expected = torch.randn(VOCAB, HIDDEN)
+        with torch.device("meta"):
+            draft = _Draft()
+        with tempfile.TemporaryDirectory() as root:
+            _write_sharded_checkpoint(root, expected)
+            param = self._load(draft, root)
+        self.assertFalse(param.is_meta)
+        self.assertIs(param, draft.model.embed_tokens.weight)
+        self._assert_loaded(param, expected)
+
+        with torch.device("meta"):
+            control = _Draft()
+        weight = control.model.embed_tokens.weight
+        try:
+            weight.weight_loader(weight, expected)
+        except (RuntimeError, NotImplementedError):
+            pass
+        self.assertTrue(weight.is_meta)
+
     def test_weight_loader_receives_full_vocab_tensor(self):
         """The TP shard is the parameter's weight_loader's job; the helper must hand
         it the whole checkpoint tensor, not a pre-sliced one."""

@@ -227,6 +227,21 @@ def load_draft_embedding_from_checkpoint(
             "this pipeline stage (https://github.com/sgl-project/sglang/issues/39634)."
         )
     param_name, param = found
+    if param.is_meta:
+        # A draft that expects the target's table builds a meta placeholder
+        # (qwen4_exp_mtp); a pipeline stage without the target's embedding fills it here.
+        # A meta tensor cannot take real storage through .data: replace the
+        # parameter on its module, keeping its loader attributes.
+        device = next(
+            (p.device for p in draft_model.parameters() if not p.is_meta), None
+        )
+        real = nn.Parameter(
+            torch.empty(param.shape, dtype=param.dtype, device=device),
+            requires_grad=param.requires_grad,
+        )
+        real.__dict__.update(param.__dict__)
+        draft_model.get_submodule(param_name.removesuffix(".weight")).weight = real
+        param = real
     if load_config.load_format == LoadFormat.DUMMY:
         return param
 

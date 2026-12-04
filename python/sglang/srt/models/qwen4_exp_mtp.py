@@ -2,8 +2,8 @@
 
 import copy
 import logging
-from contextlib import ExitStack
-from typing import Optional
+from contextlib import ExitStack, nullcontext
+from typing import Iterable, Optional, Tuple
 
 import torch
 from torch import nn
@@ -17,12 +17,23 @@ from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.utils.common import add_prefix
 from sglang.srt.layers.vocab_parallel_embedding import ParallelLMHead
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
-from sglang.srt.models.qwen3_5_mtp import Qwen3_5ForCausalLMMTP
+from sglang.srt.models.qwen3_5_mtp import TARGET_EMBED_NAMES, Qwen3_5ForCausalLMMTP
 from sglang.srt.models.qwen4_exp import Qwen4ExpModel
 from sglang.srt.runtime_context import get_model, get_parallel
 from sglang.srt.utils import is_npu
 
 logger = logging.getLogger(__name__)
+
+
+class _Qwen4ExpMTPModel(Qwen4ExpModel):
+    """The draft's decoder. Its token embedding is a placeholder for the target's
+    (bound by the draft worker's ``set_embed_and_head``), so it is built on the meta
+    device: a vocab x hidden table (~1 GiB here) would otherwise take GPU memory while
+    the draft loads and stay counted until after the KV pool is sized."""
+
+    def _build_embed_tokens(self, config) -> nn.Module:
+        with torch.device("meta"):
+            return super()._build_embed_tokens(config)
 
 
 class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
@@ -56,20 +67,48 @@ class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
         self.input_embeds_hidden_size = self.hidden_size * self.hc_count
         self._mtp_input_fusion = self._init_mtp_input_fusion(config)
 
-        self.model = Qwen4ExpModel(
+        # The draft worker binds the target's embedding and lm_head into this model
+        # before it runs; the checkpoint has no MTP head. A pipeline stage without the
+        # target's embedding loads the checkpoint's into the placeholder instead
+        # (pp_draft_embedding.load_draft_embedding_from_checkpoint). The draft is built
+        # under draft_pp_context, so the target's PP size is not visible here.
+        self.shares_target_vocab = not config.tie_word_embeddings
+        model_cls = _Qwen4ExpMTPModel if self.shares_target_vocab else Qwen4ExpModel
+        self.model = model_cls(
             config,
             quant_config,
             prefix=add_prefix("mtp", prefix),
             is_nextn=True,
         )
-        self.lm_head = ParallelLMHead(
-            config.vocab_size,
-            config.hidden_size,
-            quant_config=quant_config,
-            prefix=add_prefix("model.shared_head.head", prefix),
-            use_attn_tp_group=get_parallel().enable_dp_lm_head,
-        )
+        with torch.device("meta") if self.shares_target_vocab else nullcontext():
+            self.lm_head = ParallelLMHead(
+                config.vocab_size,
+                config.hidden_size,
+                quant_config=quant_config,
+                prefix=add_prefix("model.shared_head.head", prefix),
+                use_attn_tp_group=get_parallel().enable_dp_lm_head,
+            )
         self.logits_processor = LogitsProcessor(config)
+
+    def load_weights(
+        self, weights: Iterable[Tuple[str, torch.Tensor]], is_mtp: bool = False
+    ):
+        if self.shares_target_vocab:
+            # The meta placeholder takes the target's table; don't read it twice.
+            weights = ((n, w) for n, w in weights if n not in TARGET_EMBED_NAMES)
+        return super().load_weights(weights, is_mtp)
+
+    def set_embed_and_head(self, embed, head):
+        super().set_embed_and_head(embed, head)
+        for name, weight in (
+            ("embed_tokens", self.model.embed_tokens.weight),
+            ("lm_head", self.lm_head.weight),
+        ):
+            if weight.is_meta:
+                raise RuntimeError(
+                    f"Qwen4-Exp MTP: the draft's {name} is a placeholder for the "
+                    f"target's, but the target did not provide one"
+                )
 
     def _init_pre_fc_norms(self, config: PretrainedConfig) -> None:
         self.pre_fc_norm_embedding = GemmaRMSNorm(
