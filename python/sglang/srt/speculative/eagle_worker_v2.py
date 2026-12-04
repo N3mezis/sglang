@@ -444,9 +444,11 @@ class EagleDraftWorker(EagleDraftWorkerBase):
 
         else:
             if self.hot_token_id is not None and head is not None:
-                head = head.clone()
+                # Gather the hot rows straight out of the target's head: cloning the
+                # whole vocab x hidden table first only to index it held a second
+                # full copy (~1 GB for a 248k vocab) on the device at once.
                 self.hot_token_id = self.hot_token_id.to(head.device)
-                head.data = head.data[self.hot_token_id]
+                head = head.data[self.hot_token_id]
 
             # Share the embedding and lm_head
             self.draft_runner.model.set_embed_and_head(embed, head)

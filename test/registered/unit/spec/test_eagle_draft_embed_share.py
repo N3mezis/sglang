@@ -10,6 +10,8 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import torch
+
 from sglang.srt.environ import envs
 from sglang.srt.speculative.eagle_worker_v2 import EagleDraftWorker
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -83,6 +85,48 @@ class TestEagleDraftEmbedShare(CustomTestCase):
         self.assertEqual(len(share), 1, "__init__ must call the early share once")
         self.assertEqual(len(runner), 1, "__init__ must set self.draft_runner once")
         self.assertGreater(share[0], runner[0])
+
+
+def _clone_guard():
+    """Fail any clone of a tensor with more rows than the hot set."""
+    real = torch.Tensor.clone
+
+    def guarded(t, *a, **k):
+        if t.dim() == 2 and t.shape[0] > 3:
+            raise AssertionError(f"full-size clone of {tuple(t.shape)}")
+        return real(t, *a, **k)
+
+    return patch.object(torch.Tensor, "clone", guarded)
+
+
+class TestHotTokenHead(CustomTestCase):
+    def _init_lm_head(self, hot):
+        target_head = torch.arange(32.0).reshape(8, 4)
+        worker = EagleDraftWorker.__new__(EagleDraftWorker)
+        worker.hot_token_id = hot
+        worker.speculative_algorithm = MagicMock(is_eagle3=lambda: False)
+        worker.target_worker = MagicMock()
+        worker.draft_runner = MagicMock()
+        with (
+            patch.object(
+                EagleDraftWorker,
+                "_resolve_shared_embed_and_head",
+                lambda self: (None, target_head),
+            ),
+            _clone_guard(),
+        ):
+            worker.init_lm_head()
+        (_, head), _ = worker.draft_runner.model.set_embed_and_head.call_args
+        return target_head, head
+
+    def test_hot_rows_are_gathered_without_a_full_copy(self):
+        target_head, head = self._init_lm_head(torch.tensor([6, 1, 3]))
+        self.assertTrue(torch.equal(head, target_head[[6, 1, 3]]))
+        self.assertTrue(torch.equal(target_head, torch.arange(32.0).reshape(8, 4)))
+
+    def test_negative_control_the_guard_catches_a_full_clone(self):
+        with _clone_guard(), self.assertRaisesRegex(AssertionError, "full-size clone"):
+            torch.zeros(8, 4).clone()
 
 
 if __name__ == "__main__":
