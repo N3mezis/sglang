@@ -361,6 +361,10 @@ class ServerArgs:
         "Cosmos3EdgeForConditionalGeneration",
         "Gemma4ForConditionalGeneration",
         "HYV4FlashForConditionalGeneration",
+        # Qwen4's checkpoints name these; the config maps them to the Exp class.
+        "Qwen4MoeForConditionalGeneration",
+        "Qwen4ForConditionalGeneration",
+        "Qwen4ExpForConditionalGeneration",
     )
 
     # The attention-backend allow-list is enforced via
