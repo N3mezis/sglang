@@ -4,8 +4,11 @@ import pytest
 import torch
 import torch.nn.functional as F
 
+from sglang.kernels.arch import current_arch
+from sglang.kernels.ops.gemm import hc_mix
 from sglang.kernels.ops.gemm.hc_mix import (
     _FUSED_MIX_MAX_ROWS,
+    _pick_block_k,
     fused_hc_mix,
     fused_hc_mix_supported,
 )
@@ -78,6 +81,48 @@ def test_fused_hc_mix_no_less_accurate_than_eager():
 def test_fused_hc_mix_gate_rejects_prefill_rows():
     x, w_down, w_up = _make_inputs(_FUSED_MIX_MAX_ROWS + 1, torch.bfloat16)
     assert not fused_hc_mix_supported(x, w_down, w_up)
+
+
+# Shared memory per CTA of the compiled kernel on an RTX 5070 Ti (T152541).
+_CTA_SMEM = {256: 51200, 128: 43008}.__getitem__
+
+
+def test_block_k_keeps_256_where_it_leaves_half_the_sm():
+    assert _pick_block_k(233472, _CTA_SMEM) == 256  # H100: 228 KB per SM
+
+
+def test_block_k_drops_to_128_on_a_100kb_sm():
+    assert _pick_block_k(102400, _CTA_SMEM) == 128  # RTX 5070 Ti / 4090 / L4
+
+
+def test_block_k_boundary_counts_the_reserved_kib():
+    # Exactly half free with the driver's 1 KiB per CTA keeps 256; one byte less must not
+    # (a rule without the reserve, or with another fraction, fails one side).
+    fits = 2 * (51200 + 1024)
+    assert _pick_block_k(fits, _CTA_SMEM) == 256
+    assert _pick_block_k(fits - 2, _CTA_SMEM) == 128
+
+
+def test_block_k_on_this_gpu_matches_its_compiled_kernel():
+    x, w_down, w_up = _make_inputs(1, torch.bfloat16)
+    hc_mix._block_k_cache.clear()
+    fused_hc_mix(x, w_down, w_up, HC_COUNT, HIDDEN_SIZE)
+    (chosen,) = hc_mix._block_k_cache.values()
+    seen = {}
+    real = hc_mix._pick_block_k
+
+    def record(smem_per_sm, cta_smem):
+        seen.update({b: cta_smem(b) for b in hc_mix._BLOCK_K_CHOICES})
+        return real(smem_per_sm, cta_smem)
+
+    hc_mix._block_k_cache.clear()
+    hc_mix._pick_block_k = record
+    try:
+        fused_hc_mix(x, w_down, w_up, HC_COUNT, HIDDEN_SIZE)
+    finally:
+        hc_mix._pick_block_k = real
+    assert seen and all(v > 0 for v in seen.values()), seen
+    assert chosen == real(current_arch().smem_per_sm, seen.__getitem__)
 
 
 if __name__ == "__main__":

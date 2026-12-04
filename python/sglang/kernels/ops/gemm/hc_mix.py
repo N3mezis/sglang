@@ -20,6 +20,12 @@ _is_npu = is_npu()
 
 _FUSED_MIX_MAX_ROWS = 16
 
+# K chunk of the down projection, largest first (see _pick_block_k).
+_BLOCK_K_CHOICES = (256, 128)
+# Shared memory the driver reserves per CTA on top of what the kernel declares (SM 8.x-12.x).
+_SMEM_RESERVED_PER_CTA = 1024
+_block_k_cache: dict = {}
+
 
 @triton.jit
 def _grid_barrier(counter_ptr, num_ctas):
@@ -185,6 +191,37 @@ def fused_hc_mix_supported(
     )
 
 
+def _pick_block_k(smem_per_sm: int, cta_smem) -> int:
+    """Largest K chunk whose CTA leaves at least half of its SM's shared memory free.
+
+    The grid is one persistent CTA per SM joined by a grid barrier. Next to a kernel on
+    another stream, a CTA that needs more shared memory than its SM has left waits for that
+    kernel's CTAs to finish, and the barrier holds every other CTA with it. On an RTX 5070 Ti
+    (100 KB per SM) BLOCK_K 256 (51200 B per CTA) ran 15 -> 42-97 us per call next to 8-24
+    busy CTAs while BLOCK_K 128 (43008 B) stayed at 15.8 us; registers and threads left were
+    the same for both. Where 256 leaves half free (H100: 228 KB per SM) it is kept.
+    ``cta_smem(block_k)`` is the compiled kernel's shared memory per CTA."""
+    for block_k in _BLOCK_K_CHOICES:
+        if cta_smem(block_k) + _SMEM_RESERVED_PER_CTA <= smem_per_sm // 2:
+            return block_k
+    return _BLOCK_K_CHOICES[-1]
+
+
+def _block_k(args: tuple, consts: dict) -> int:
+    x = args[0]
+    key = (x.device, x.dtype, consts["HC"])
+    if key not in _block_k_cache:
+
+        def cta_smem(block_k: int) -> int:
+            kernel = _hc_mix_persistent_kernel.warmup(
+                *args, BLOCK_K=block_k, grid=(1,), **consts
+            )
+            return kernel.metadata.shared
+
+        _block_k_cache[key] = _pick_block_k(current_arch().smem_per_sm, cta_smem)
+    return _block_k_cache[key]
+
+
 def fused_hc_mix(
     hyper_input_normed: torch.Tensor,
     w_down: torch.Tensor,
@@ -201,7 +238,7 @@ def fused_hc_mix(
     out = torch.empty((rows, hs), dtype=hyper_input_normed.dtype, device=device)
     if rows == 0:
         return out
-    _hc_mix_persistent_kernel[(num_ctas,)](
+    args = (
         hyper_input_normed,
         w_down,
         w_up,
@@ -214,12 +251,9 @@ def fused_hc_mix(
         rows,
         num_ctas,
         1.0 / hc,
-        ROWS=rows_pad,
-        HC=hc,
-        BLOCK_N=32,
-        BLOCK_K=256,
-        BLOCK_J=32,
-        BLOCK_R=64,
-        num_warps=8,
+    )
+    consts = dict(ROWS=rows_pad, HC=hc, BLOCK_N=32, BLOCK_J=32, BLOCK_R=64, num_warps=8)
+    _hc_mix_persistent_kernel[(num_ctas,)](
+        *args, BLOCK_K=_block_k(args, consts), **consts
     )
     return out
